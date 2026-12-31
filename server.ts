@@ -106,15 +106,19 @@ app.post('/api/gemini/generate-notes', async (req, res) => {
   res.flushHeaders?.();
 
   let aborted = false;
-  req.on('close', () => {
-    aborted = true;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      aborted = true;
+    }
   });
 
-  const promptText = `Create comprehensive, deeply researched, and visually appealing educational notes for the topic: "${topic}".
+  const buildPromptText = (useSearch: boolean) => `Create comprehensive, deeply researched, and visually appealing educational notes for the topic: "${topic}".
 Additional Context/Details provided by user: "${details}"
 
 RESEARCH INSTRUCTIONS:
-- Use Google Search to find the most accurate, up-to-date, and detailed information about "${topic}".
+${useSearch
+  ? `- Use Google Search to find the most accurate, up-to-date, and detailed information about "${topic}".`
+  : `- Draw on accurate, up-to-date, and thorough domain knowledge about "${topic}".`}
 - Deeply analyze the topic, including its history, core principles, advanced concepts, and real-world applications.
 - If "${details}" contains specific sub-topics, ensure they are explored in depth.
 
@@ -201,79 +205,87 @@ Use the following format for diagrams:
 
 Structure the notes to look like a high-quality "cheat sheet" or "study guide".`;
 
-  const primaryConfig = {
-    model: 'gemini-3.8-flash',
-    contents: { parts: [{ text: promptText }] },
-    config: {
-      tools: [{ googleSearch: {} }],
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+  const attempts = [
+    {
+      model: 'gemini-3.5-flash-lite',
+      useSearch: true,
+      contents: { parts: [{ text: buildPromptText(true) }] },
+      config: {
+        tools: [{ googleSearch: {} }],
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      },
     },
-  };
-
-  const fallbackConfig = {
-    model: 'gemini-3.1-flash-lite',
-    contents: { parts: [{ text: promptText }] },
-    config: {
-      tools: [{ googleSearch: {} }],
-      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+    {
+      model: 'gemini-3.5-flash-lite',
+      useSearch: false,
+      contents: { parts: [{ text: buildPromptText(false) }] },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      },
     },
-  };
+    {
+      model: 'gemini-helium',
+      useSearch: false,
+      contents: { parts: [{ text: buildPromptText(false) }] },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    },
+  ];
 
   let fullText = '';
   let chunkCount = 0;
   const estimatedChunks = 100;
 
   try {
-    let stream: any;
-    let modelUsed = primaryConfig.model;
+    let modelUsed = '';
+    let lastErr: any = null;
 
-    try {
-      stream = await ai.models.generateContentStream(primaryConfig);
-    } catch (initErr: any) {
-      if (isQuotaOrRateLimitError(initErr)) {
-        console.warn(`Primary model ${primaryConfig.model} quota exceeded on init. Falling back to ${fallbackConfig.model}...`);
-        await new Promise((r) => setTimeout(r, 1000));
-        stream = await ai.models.generateContentStream(fallbackConfig);
-        modelUsed = fallbackConfig.model;
-      } else {
-        throw initErr;
-      }
-    }
+    for (let i = 0; i < attempts.length; i++) {
+      if (aborted) break;
+      const attempt = attempts[i];
+      modelUsed = attempt.model;
 
-    try {
-      for await (const chunk of stream) {
-        if (aborted) break;
-        const text = chunk.text;
-        if (text) {
-          fullText += text;
-          chunkCount++;
-          const progress = Math.min(Math.round((chunkCount / estimatedChunks) * 100), 99);
-          res.write(`data: ${JSON.stringify({ type: 'chunk', text, fullText, progress, model: modelUsed })}\n\n`);
-        }
-      }
-    } catch (streamErr: any) {
-      if (chunkCount === 0 && isQuotaOrRateLimitError(streamErr) && modelUsed !== fallbackConfig.model) {
-        console.warn(`Primary model ${modelUsed} stream hit quota limit on first chunk. Retrying with fallback ${fallbackConfig.model}...`);
-        await new Promise((r) => setTimeout(r, 1200));
-        const fallbackStream = await ai.models.generateContentStream(fallbackConfig);
-        modelUsed = fallbackConfig.model;
-        for await (const chunk of fallbackStream) {
+      try {
+        const stream = await ai.models.generateContentStream({
+          model: attempt.model,
+          contents: attempt.contents,
+          config: attempt.config,
+        });
+
+        for await (const chunk of stream) {
           if (aborted) break;
           const text = chunk.text;
           if (text) {
             fullText += text;
             chunkCount++;
             const progress = Math.min(Math.round((chunkCount / estimatedChunks) * 100), 99);
-            res.write(`data: ${JSON.stringify({ type: 'chunk', text, fullText, progress, model: modelUsed })}\n\n`);
+            res.write(`data: ${JSON.stringify({ type: 'chunk', text, fullText, progress, model: modelUsed, isOffline: false })}\n\n`);
           }
         }
-      } else {
-        throw streamErr;
+
+        if (chunkCount > 0 || aborted) {
+          lastErr = null;
+          break;
+        }
+      } catch (attemptErr: any) {
+        lastErr = attemptErr;
+        if (chunkCount === 0 && isQuotaOrRateLimitError(attemptErr) && i < attempts.length - 1) {
+          console.warn(
+            `Model ${attempt.model} (search=${attempt.useSearch}) unavailable/quota-limited. Trying next online option...`
+          );
+          continue;
+        }
+        throw attemptErr;
       }
     }
 
+    if (lastErr && chunkCount === 0) {
+      throw lastErr;
+    }
+
     if (!aborted) {
-      res.write(`data: ${JSON.stringify({ type: 'done', fullText, progress: 100, model: modelUsed })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'done', fullText, progress: 100, model: modelUsed, isOffline: false })}\n\n`);
       res.end();
     }
   } catch (error: any) {
@@ -330,8 +342,10 @@ app.post('/api/gemini/generate-flowchart', async (req, res) => {
   res.flushHeaders?.();
 
   let aborted = false;
-  req.on('close', () => {
-    aborted = true;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      aborted = true;
+    }
   });
 
   const promptText = `Create a comprehensive, highly structured 1-page summary flowchart for the topic: "${topic}".
@@ -381,77 +395,76 @@ graph TD
 \`\`\`
 - Do not include any other text before or after the mermaid block.`;
 
-  const primaryConfig = {
-    model: 'gemini-3.8-flash',
-    contents: { parts: [{ text: promptText }] },
-  };
-
-  const fallbackConfig = {
-    model: 'gemini-3.1-flash-lite',
-    contents: { parts: [{ text: promptText }] },
-  };
+  const attempts = [
+    {
+      model: 'gemini-3.5-flash-lite',
+      contents: { parts: [{ text: promptText }] },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      },
+    },
+    {
+      model: 'gemini-helium',
+      contents: { parts: [{ text: promptText }] },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    },
+  ];
 
   let fullText = '';
   let chunkCount = 0;
   const estimatedChunks = 50;
 
   try {
-    let stream: any;
-    let modelUsed = primaryConfig.model;
+    let modelUsed = '';
+    let lastErr: any = null;
 
-    try {
-      stream = await ai.models.generateContentStream(primaryConfig);
-    } catch (initErr: any) {
-      if (isQuotaOrRateLimitError(initErr)) {
-        console.warn(`Primary flowchart model ${primaryConfig.model} quota exceeded on init. Falling back to ${fallbackConfig.model}...`);
-        await new Promise((r) => setTimeout(r, 1000));
-        stream = await ai.models.generateContentStream(fallbackConfig);
-        modelUsed = fallbackConfig.model;
-      } else {
-        throw initErr;
-      }
-    }
+    for (let i = 0; i < attempts.length; i++) {
+      if (aborted) break;
+      const attempt = attempts[i];
+      modelUsed = attempt.model;
 
-    try {
-      for await (const chunk of stream) {
-        if (aborted) break;
-        const text = chunk.text;
-        if (text) {
-          fullText += text;
-          chunkCount++;
-          const progress = Math.min(Math.round((chunkCount / estimatedChunks) * 100), 99);
-          res.write(`data: ${JSON.stringify({ type: 'chunk', text, fullText, progress, model: modelUsed })}\n\n`);
-        }
-      }
-    } catch (streamErr: any) {
-      if (chunkCount === 0 && isQuotaOrRateLimitError(streamErr) && modelUsed !== fallbackConfig.model) {
-        console.warn(`Primary flowchart model ${modelUsed} stream hit quota limit on first chunk. Retrying with fallback ${fallbackConfig.model}...`);
-        await new Promise((r) => setTimeout(r, 1200));
-        const fallbackStream = await ai.models.generateContentStream(fallbackConfig);
-        modelUsed = fallbackConfig.model;
-        for await (const chunk of fallbackStream) {
+      try {
+        const stream = await ai.models.generateContentStream(attempt);
+
+        for await (const chunk of stream) {
           if (aborted) break;
           const text = chunk.text;
           if (text) {
             fullText += text;
             chunkCount++;
             const progress = Math.min(Math.round((chunkCount / estimatedChunks) * 100), 99);
-            res.write(`data: ${JSON.stringify({ type: 'chunk', text, fullText, progress, model: modelUsed })}\n\n`);
+            res.write(`data: ${JSON.stringify({ type: 'chunk', text, fullText, progress, model: modelUsed, isOffline: false })}\n\n`);
           }
         }
-      } else {
-        throw streamErr;
+
+        if (chunkCount > 0 || aborted) {
+          lastErr = null;
+          break;
+        }
+      } catch (attemptErr: any) {
+        lastErr = attemptErr;
+        if (chunkCount === 0 && isQuotaOrRateLimitError(attemptErr) && i < attempts.length - 1) {
+          console.warn(`Flowchart model ${attempt.model} unavailable/quota-limited. Trying next online option...`);
+          continue;
+        }
+        throw attemptErr;
       }
     }
 
+    if (lastErr && chunkCount === 0) {
+      throw lastErr;
+    }
+
     if (!aborted) {
-      res.write(`data: ${JSON.stringify({ type: 'done', fullText, progress: 100, model: modelUsed })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'done', fullText, progress: 100, model: modelUsed, isOffline: false })}\n\n`);
       res.end();
     }
   } catch (error: any) {
     const cleanMsg = parseAndCleanErrorMessage(error);
     console.warn('Gemini generate-flowchart error (attempting offline fallback):', cleanMsg);
-    if (isQuotaOrRateLimitError(error)) {
+    if (isQuotaOrRateLimitError(error) || isQuotaOrRateLimitError(cleanMsg) || cleanMsg.includes("429") || cleanMsg.toLowerCase().includes("quota")) {
       try {
         console.log('Streaming offline flowchart due to quota exhaustion...');
         const offlineFlowchart = await generateOfflineFlowchartSummary(topic, content);

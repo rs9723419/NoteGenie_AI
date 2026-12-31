@@ -266,6 +266,10 @@ export async function generateFlowchartSummary(
 
         const data = JSON.parse(dataStr);
 
+        if (data.isOffline) {
+          onOfflineFallback?.();
+        }
+
         if (data.type === 'chunk') {
           if (typeof data.progress === 'number') {
             onProgress(data.progress);

@@ -27,6 +27,8 @@
   <a href="#-project-structure"><strong>Structure</strong></a>
 </p>
 
+<p><strong>Developed and managed by <a href="https://github.com/devankit624">@devankit624</a></strong></p>
+
 </div>
 
 ---
@@ -228,6 +230,15 @@ graph LR
 
 ---
 
+## 👨‍💻 Maintainer
+
+**[devankit624](https://github.com/devankit624)**
+
+- GitHub: [github.com/devankit624](https://github.com/devankit624)
+- Role: Developed and managed by **@devankit624**
+
+---
+
 <div align="center">
 
 <img src="./docs/logo.svg" alt="StudyNotes AI Logo" width="56" />
@@ -235,6 +246,10 @@ graph LR
 <br />
 
 <strong>StudyNotes AI</strong> — Crafted for fast learning, clean handouts, and effortless sharing.
+
+<br />
+
+<strong>Developed and managed by <a href="https://github.com/devankit624">@devankit624</a></strong>
 
 <br /><br />
 
